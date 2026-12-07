@@ -1,10 +1,10 @@
 package com.questnightbrightness
 
 import android.app.Activity
+import android.app.Dialog
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
-import android.content.Context
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.database.ContentObserver
@@ -14,29 +14,31 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
+import com.questnightbrightness.BrightnessSettings.Companion.DEFAULT_MINIMUM
+import com.questnightbrightness.BrightnessSettings.Companion.DIM_LEVEL
+import com.questnightbrightness.BrightnessSettings.Companion.LOWEST_LEVEL
+import com.questnightbrightness.BrightnessSettings.Companion.MANUAL
+import com.questnightbrightness.BrightnessSettings.Companion.META_MINIMUM
 import kotlin.math.roundToInt
 
-/** A Quest panel app that only writes Settings.System.SCREEN_BRIGHTNESS. */
 class MainActivity : Activity() {
     companion object {
-        private const val MIN_BRIGHTNESS = 1
-        private const val DIM_BRIGHTNESS = 10
-        private const val META_MINIMUM = 45
-        private const val PREFS = "brightness_restore_state"
-        private const val KEY_HAS_PREVIOUS = "has_previous"
-        private const val KEY_PREVIOUS_BRIGHTNESS = "previous_brightness"
-        private const val KEY_PREVIOUS_MODE = "previous_mode"
+        private const val PREVIEW_DURATION_MS = 10_000L
     }
 
     private enum class Screen { PERMISSION, MAIN }
@@ -44,9 +46,20 @@ class MainActivity : Activity() {
     private var displayedScreen: Screen? = null
     private var isRefreshing = false
     private var isSliderAnimating = false
+    private var isSliderTracking = false
     private var sliderAnimator: ValueAnimator? = null
+    private val brightness by lazy { BrightnessSettings(this) }
+    private val handler = Handler(Looper.getMainLooper())
+    private var preview: Dialog? = null
+    private var minimumDialog: Dialog? = null
+    private var countdown: Runnable? = null
+    private var previewDeadline = 0L
+    private val minimum get() = brightness.minimum
+    private val dimLevel get() = maxOf(DIM_LEVEL, minimum)
     private lateinit var currentValue: TextView
     private lateinit var slider: BrightnessSliderView
+    private lateinit var minimumLabel: TextView
+    private lateinit var minimumButton: Button
     private lateinit var restoreButton: Button
     private lateinit var presetNight: LinearLayout
     private lateinit var presetDim: LinearLayout
@@ -54,8 +67,10 @@ class MainActivity : Activity() {
     private lateinit var presetNightIcon: ImageView
     private lateinit var presetDimIcon: ImageView
     private lateinit var presetMetaIcon: ImageView
+    private lateinit var presetNightLevel: TextView
+    private lateinit var presetDimLevel: TextView
 
-    private val brightnessObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
+    private val brightnessObserver = object : ContentObserver(handler) {
         override fun onChange(selfChange: Boolean) = showAppropriateScreen()
     }
 
@@ -67,10 +82,20 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        // An interrupted, unconfirmed write survives process recreation.
+        if (Settings.System.canWrite(this) && brightness.pending != null) revertPreview()
         showAppropriateScreen()
     }
 
+    override fun onPause() {
+        isSliderTracking = false
+        if (preview != null) revertPreview()
+        minimumDialog?.dismiss()
+        super.onPause()
+    }
+
     override fun onDestroy() {
+        sliderAnimator?.cancel()
         contentResolver.unregisterContentObserver(brightnessObserver)
         super.onDestroy()
     }
@@ -96,6 +121,16 @@ class MainActivity : Activity() {
             displayedScreen = Screen.PERMISSION
             setContentView(createPermissionScreen())
         }
+    }
+
+    private fun refreshMinimumControls() {
+        val floor = minimum
+        slider.setRange(floor, META_MINIMUM)
+        slider.contentDescription = getString(R.string.brightness_slider_description, floor, META_MINIMUM)
+        minimumLabel.text = floor.toString()
+        minimumButton.text = getString(R.string.minimum_brightness_value, floor)
+        presetNightLevel.text = floor.toString()
+        presetDimLevel.text = dimLevel.toString()
     }
 
     private fun createPermissionScreen(): View = scrollContainer { content ->
@@ -132,18 +167,32 @@ class MainActivity : Activity() {
         content.addView(space(28))
 
         slider = BrightnessSliderView(this).apply {
-            setRange(MIN_BRIGHTNESS, META_MINIMUM)
+            setRange(minimum, META_MINIMUM)
             setValue(META_MINIMUM)
-            contentDescription = getString(R.string.brightness_slider_description)
             onValueChanged = { value, fromUser ->
-                if (fromUser) applyBrightness(value)
+                if (fromUser) {
+                    if (isSliderTracking) showBrightnessValue(value)
+                    else changeBrightness(BrightnessState(value, MANUAL))
+                }
             }
-            onStartTracking = { sliderAnimator?.cancel() }
+            onStartTracking = {
+                sliderAnimator?.cancel()
+                isSliderTracking = true
+            }
+            onStopTracking = { cancelled ->
+                isSliderTracking = false
+                if (cancelled) refreshMainUi()
+                else changeBrightness(BrightnessState(value, MANUAL))
+            }
         }
         content.addView(slider, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52)))
         content.addView(brightnessRangeLabels())
         content.addView(space(32))
         content.addView(presetRow())
+        content.addView(space(14))
+        minimumButton = secondaryButton("") { showMinimumDialog() }
+        content.addView(minimumButton)
+        refreshMinimumControls()
         content.addView(space(28))
         content.addView(systemAccessCard())
         content.addView(space(14))
@@ -156,11 +205,13 @@ class MainActivity : Activity() {
 
     private fun brightnessRangeLabels(): View = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
-        addView(rangeLabel(MIN_BRIGHTNESS, R.string.darkest, Gravity.START), weighted())
+        addView(rangeLabel(minimum, R.string.darkest, Gravity.START).also {
+            minimumLabel = it.getChildAt(0) as TextView
+        }, weighted())
         addView(rangeLabel(META_MINIMUM, R.string.meta_minimum, Gravity.END), weighted())
     }
 
-    private fun rangeLabel(value: Int, label: Int, gravity: Int): View = LinearLayout(this).apply {
+    private fun rangeLabel(value: Int, label: Int, gravity: Int): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         this.gravity = gravity
         addView(copy(value.toString(), 22, getColor(R.color.text_primary)).apply { this.gravity = gravity })
@@ -169,30 +220,32 @@ class MainActivity : Activity() {
 
     private fun presetRow(): View = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
-        presetNight = presetCard(R.drawable.ic_moon, R.string.preset_night, MIN_BRIGHTNESS).also {
+        presetNightLevel = copy(minimum.toString(), 17).apply { gravity = Gravity.CENTER }
+        presetNight = presetCard(R.drawable.ic_moon, R.string.preset_night, presetNightLevel) { minimum }.also {
             presetNightIcon = it.getChildAt(0) as ImageView
             addView(it, weighted(marginEnd = 8))
         }
-        presetDim = presetCard(R.drawable.ic_sun, R.string.preset_dim, DIM_BRIGHTNESS).also {
+        presetDimLevel = copy(dimLevel.toString(), 17).apply { gravity = Gravity.CENTER }
+        presetDim = presetCard(R.drawable.ic_sun, R.string.preset_dim, presetDimLevel) { dimLevel }.also {
             presetDimIcon = it.getChildAt(0) as ImageView
             addView(it, weighted(marginStart = 4, marginEnd = 4))
         }
-        presetMeta = presetCard(R.drawable.ic_sun, R.string.preset_meta, META_MINIMUM).also {
+        val metaLevel = copy(META_MINIMUM.toString(), 17).apply { gravity = Gravity.CENTER }
+        presetMeta = presetCard(R.drawable.ic_sun, R.string.preset_meta, metaLevel) { META_MINIMUM }.also {
             presetMetaIcon = it.getChildAt(0) as ImageView
             addView(it, weighted(marginStart = 8))
         }
     }
 
-    private fun presetCard(icon: Int, title: Int, value: Int): LinearLayout = LinearLayout(this).apply {
+    private fun presetCard(icon: Int, title: Int, levelLabel: TextView, level: () -> Int): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         gravity = Gravity.CENTER
         minimumHeight = dp(148)
         isClickable = true
         isFocusable = true
-        contentDescription = getString(title)
         setPadding(dp(10), dp(16), dp(10), dp(14))
         setBackgroundResource(R.drawable.bg_preset)
-        setOnClickListener { applyPresetBrightness(value) }
+        setOnClickListener { applyPresetBrightness(level()) }
         attachPressScale(this)
         addView(ImageView(this@MainActivity).apply {
             setImageResource(icon)
@@ -201,7 +254,7 @@ class MainActivity : Activity() {
         addView(space(8))
         addView(copy(getString(title), 20, getColor(R.color.text_primary)).apply { gravity = Gravity.CENTER })
         addView(space(2))
-        addView(copy(value.toString(), 17).apply { gravity = Gravity.CENTER })
+        addView(levelLabel)
     }
 
     private fun systemAccessCard(): View = LinearLayout(this).apply {
@@ -249,36 +302,23 @@ class MainActivity : Activity() {
         addView(copy(getString(description), 16, getColor(R.color.text_primary)), weighted())
     }
 
-    // Existing brightness and restoration behavior is intentionally retained below.
-    private fun applyBrightness(value: Int) {
-        if (value !in MIN_BRIGHTNESS..META_MINIMUM || !Settings.System.canWrite(this)) return
-        savePreviousStateIfNeeded()
-        Settings.System.putInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS_MODE,
-            Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
-        Settings.System.putInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, value)
-        refreshMainUi()
-    }
-
-    /** Apply system brightness immediately, while only the visual slider moves smoothly. */
     private fun applyPresetBrightness(value: Int) {
         val startValue = slider.value
         sliderAnimator?.cancel()
+        isSliderAnimating = startValue != value
+        changeBrightness(BrightnessState(value, MANUAL))
         if (startValue == value) {
-            applyBrightness(value)
             return
         }
-
-        isSliderAnimating = true
-        applyBrightness(value)
-        sliderAnimator = ValueAnimator.ofInt(startValue, value).apply {
+        val actual = brightness.read().level.coerceIn(minimum, META_MINIMUM)
+        sliderAnimator = ValueAnimator.ofInt(startValue, actual).apply {
             duration = 260L
             interpolator = DecelerateInterpolator(1.5f)
             addUpdateListener { slider.setValue(it.animatedValue as Int) }
             addListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) {
                     isSliderAnimating = false
-                    val actual = readBrightness()
-                    if (actual in MIN_BRIGHTNESS..META_MINIMUM) slider.setValue(actual)
+                    refreshMainUi()
                 }
             })
             start()
@@ -286,31 +326,208 @@ class MainActivity : Activity() {
     }
 
     private fun restorePreviousBrightness() {
-        if (!Settings.System.canWrite(this)) return
-        val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        if (!prefs.getBoolean(KEY_HAS_PREVIOUS, false)) return
-        Settings.System.putInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS_MODE,
-            prefs.getInt(KEY_PREVIOUS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL))
-        Settings.System.putInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS,
-            prefs.getInt(KEY_PREVIOUS_BRIGHTNESS, META_MINIMUM))
-        prefs.edit().clear().apply()
+        brightness.previous?.let { changeBrightness(it, restoring = true) }
+    }
+
+    private fun changeBrightness(target: BrightnessState, restoring: Boolean = false) {
+        if (preview != null) return
+        if (!Settings.System.canWrite(this)) {
+            showAppropriateScreen()
+            return
+        }
+        // A failed rollback must not be replaced by another preview.
+        if (brightness.pending != null && !revertPreview()) return
+        val original = brightness.read()
+        if (!restoring && target == original) {
+            refreshMainUi()
+            return
+        }
+        if (!brightness.beginChange(original)) {
+            refreshMainUi()
+            showBrightnessError()
+            return
+        }
+        // An adaptive-mode change may dim the display even if the stored level goes up.
+        if (brightness.confirmChanges && (target.level < original.level || target.mode != original.mode)) {
+            showBrightnessPreview(target.level, restoring)
+        }
+        if (!brightness.write(target)) {
+            if (revertPreview()) showBrightnessError()
+            return
+        }
+        if (preview == null) {
+            acceptBrightness(original, restoring)
+        } else {
+            startCountdown()
+        }
         refreshMainUi()
     }
 
-    private fun savePreviousStateIfNeeded() {
-        val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        if (prefs.getBoolean(KEY_HAS_PREVIOUS, false)) return
-        prefs.edit()
-            .putBoolean(KEY_HAS_PREVIOUS, true)
-            .putInt(KEY_PREVIOUS_BRIGHTNESS, readBrightness())
-            .putInt(KEY_PREVIOUS_MODE, readBrightnessMode())
-            .apply()
+    private fun showBrightnessPreview(level: Int, restoring: Boolean) {
+        val dialog = Dialog(this)
+        preview = dialog
+        val countdownText = copy("", 16)
+        val skipFuturePrompts = confirmationCheckbox(R.string.preview_skip_future)
+        val keep = primaryButton(getString(R.string.preview_keep)) {
+            val original = brightness.pending ?: return@primaryButton
+            if (SystemClock.elapsedRealtime() < previewDeadline) {
+                acceptBrightness(original, restoring, skipFuturePrompts.isChecked)
+            } else {
+                revertPreview()
+            }
+        }
+        val revert = secondaryButton(getString(R.string.preview_revert)) { revertPreview() }
+        val content = dialogContent().apply {
+            addView(headline(getString(R.string.preview_title, level), 24))
+            addView(space(10))
+            addView(countdownText)
+            addView(space(4))
+            addView(skipFuturePrompts, matchWidth())
+            addView(space(10))
+            if (resources.configuration.screenHeightDp < 320 &&
+                resources.configuration.screenWidthDp >= 360
+            ) {
+                setPadding(dp(22), dp(16), dp(22), dp(16))
+                keep.minimumHeight = dp(56)
+                revert.minimumHeight = dp(56)
+                addView(LinearLayout(this@MainActivity).apply {
+                    addView(keep, weighted(marginEnd = 4))
+                    addView(revert, weighted(marginStart = 4))
+                }, matchWidth())
+            } else {
+                addView(keep)
+                addView(space(8))
+                addView(revert)
+            }
+        }
+        dialog.setOnCancelListener { revertPreview() }
+        showDialog(dialog, content)
+        dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        countdown = object : Runnable {
+            override fun run() {
+                val remaining = previewDeadline - SystemClock.elapsedRealtime()
+                if (remaining <= 0L) {
+                    revertPreview()
+                    return
+                }
+                val seconds = ((remaining + 999L) / 1_000L).toInt()
+                countdownText.text = getString(R.string.preview_countdown, seconds)
+                handler.postDelayed(this, (remaining - 1L) % 1_000L + 1L)
+            }
+        }
     }
 
-    private fun refreshMainUi() {
-        if (displayedScreen != Screen.MAIN || isRefreshing) return
-        isRefreshing = true
-        val value = readBrightness()
+    private fun startCountdown() {
+        previewDeadline = SystemClock.elapsedRealtime() + PREVIEW_DURATION_MS
+        countdown?.run()
+    }
+
+    private fun acceptBrightness(
+        original: BrightnessState,
+        restoring: Boolean,
+        skipFuturePrompts: Boolean = false
+    ) {
+        if (!brightness.acceptChange(original, restoring, skipFuturePrompts)) {
+            if (revertPreview(original)) showBrightnessError()
+            return
+        }
+        closePreview()
+        refreshMainUi()
+    }
+
+    private fun revertPreview(original: BrightnessState? = brightness.pending): Boolean {
+        closePreview()
+        val recovered = original == null || brightness.rollback(original)
+        sliderAnimator?.cancel()
+        refreshMainUi()
+        if (!recovered) showBrightnessError()
+        return recovered
+    }
+
+    private fun closePreview() {
+        countdown?.let { handler.removeCallbacks(it) }
+        countdown = null
+        preview?.dismiss()
+        preview = null
+    }
+
+    private fun showBrightnessError() {
+        Toast.makeText(this, R.string.brightness_error, Toast.LENGTH_LONG).show()
+    }
+
+    private fun showMinimumDialog() {
+        val dialog = Dialog(this)
+        minimumDialog = dialog
+        var selection = minimum
+        val confirmChanges = confirmationCheckbox(R.string.confirm_brightness_changes).apply {
+            isChecked = brightness.confirmChanges
+        }
+        val selectedValue = headline(selection.toString(), 28).apply { gravity = Gravity.CENTER }
+        val selector = BrightnessSliderView(this).apply {
+            setRange(LOWEST_LEVEL, META_MINIMUM - 1)
+            setValue(selection)
+            contentDescription = getString(R.string.minimum_brightness)
+            onValueChanged = { value, _ ->
+                selection = value
+                selectedValue.text = value.toString()
+            }
+        }
+        val content = dialogContent().apply {
+            addView(headline(getString(R.string.minimum_brightness), 24))
+            addView(space(10))
+            addView(copy(getString(R.string.minimum_brightness_description), 16))
+            addView(space(16))
+            addView(selectedValue, matchWidth())
+            addView(selector, matchWidth())
+            addView(secondaryButton(getString(R.string.minimum_reset, DEFAULT_MINIMUM)) {
+                selector.setValue(DEFAULT_MINIMUM)
+            })
+            addView(space(8))
+            addView(confirmChanges, matchWidth())
+            addView(space(8))
+            addView(primaryButton(getString(R.string.minimum_save)) {
+                if (!brightness.saveControls(selection, confirmChanges.isChecked)) {
+                    showBrightnessError()
+                    return@primaryButton
+                }
+                refreshMinimumControls()
+                refreshMainUi()
+                dialog.dismiss()
+            })
+        }
+        dialog.setOnDismissListener { minimumDialog = null }
+        showDialog(dialog, content)
+    }
+
+    private fun dialogContent() = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(22), dp(22), dp(22), dp(22))
+        setBackgroundResource(R.drawable.bg_card)
+    }
+
+    private fun confirmationCheckbox(label: Int) = CheckBox(this).apply {
+        setText(label)
+        textSize = 16f
+        setTextColor(getColor(R.color.text_primary))
+        minimumHeight = dp(48)
+        buttonTintList = ColorStateList(
+            arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+            intArrayOf(getColor(R.color.accent), getColor(R.color.text_secondary))
+        )
+    }
+
+    private fun showDialog(dialog: Dialog, content: LinearLayout) {
+        dialog.setContentView(ScrollView(this).apply { addView(content) })
+        dialog.setCanceledOnTouchOutside(false)
+        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
+        dialog.show()
+        dialog.window?.setLayout(
+            dp((resources.configuration.screenWidthDp - 32).coerceIn(1, 400)),
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+    }
+
+    private fun showBrightnessValue(value: Int) {
         val valueText = value.toString()
         if (currentValue.text.toString() != valueText) {
             currentValue.text = valueText
@@ -318,10 +535,17 @@ class MainActivity : Activity() {
             currentValue.translationY = dp(3).toFloat()
             currentValue.animate().alpha(1f).translationY(0f).setDuration(150L).start()
         }
-        if (!isSliderAnimating && value in MIN_BRIGHTNESS..META_MINIMUM) slider.setValue(value)
-        restoreButton.isEnabled = hasPreviousState()
-        updatePresetSelection(presetNight, presetNightIcon, value == MIN_BRIGHTNESS)
-        updatePresetSelection(presetDim, presetDimIcon, value == DIM_BRIGHTNESS)
+    }
+
+    private fun refreshMainUi() {
+        if (displayedScreen != Screen.MAIN || isRefreshing) return
+        isRefreshing = true
+        val value = brightness.read().level
+        if (!isSliderTracking) showBrightnessValue(value)
+        if (!isSliderAnimating && !isSliderTracking) slider.setValue(value)
+        restoreButton.isEnabled = brightness.previous != null
+        updatePresetSelection(presetNight, presetNightIcon, value == minimum)
+        updatePresetSelection(presetDim, presetDimIcon, value == dimLevel && dimLevel != minimum)
         updatePresetSelection(presetMeta, presetMetaIcon, value == META_MINIMUM)
         isRefreshing = false
     }
@@ -343,15 +567,6 @@ class MainActivity : Activity() {
         }
         card.isSelected = selected
     }
-
-    private fun hasPreviousState(): Boolean = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        .getBoolean(KEY_HAS_PREVIOUS, false)
-
-    private fun readBrightness(): Int = Settings.System.getInt(contentResolver,
-        Settings.System.SCREEN_BRIGHTNESS, META_MINIMUM)
-
-    private fun readBrightnessMode(): Int = Settings.System.getInt(contentResolver,
-        Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
 
     private fun openWriteSettings() {
         try {

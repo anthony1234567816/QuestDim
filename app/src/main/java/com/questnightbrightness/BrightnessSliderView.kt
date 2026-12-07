@@ -43,7 +43,7 @@ class BrightnessSliderView @JvmOverloads constructor(
 
     var onValueChanged: ((value: Int, fromUser: Boolean) -> Unit)? = null
     var onStartTracking: (() -> Unit)? = null
-    var onStopTracking: (() -> Unit)? = null
+    var onStopTracking: ((cancelled: Boolean) -> Unit)? = null
 
     init {
         isClickable = true
@@ -56,6 +56,7 @@ class BrightnessSliderView @JvmOverloads constructor(
         this.minimum = minimum
         this.maximum = maximum
         setValue(value)
+        invalidate()
     }
 
     fun setValue(newValue: Int, fromUser: Boolean = false) {
@@ -116,7 +117,7 @@ class BrightnessSliderView @JvmOverloads constructor(
                 updateFromTouch(event.x)
                 isPressed = false
                 parent?.requestDisallowInterceptTouchEvent(false)
-                onStopTracking?.invoke()
+                onStopTracking?.invoke(false)
                 invalidate()
                 performClick()
                 return true
@@ -124,7 +125,7 @@ class BrightnessSliderView @JvmOverloads constructor(
             MotionEvent.ACTION_CANCEL -> {
                 isPressed = false
                 parent?.requestDisallowInterceptTouchEvent(false)
-                onStopTracking?.invoke()
+                onStopTracking?.invoke(true)
                 invalidate()
                 return true
             }

@@ -10,4 +10,6 @@ Quest Dim does not collect, transmit, or share personal data.
 
 The app changes Android's local system display brightness after the user grants
 the **Modify system settings** permission. The app stores a previous brightness
-value locally only while it is needed for the Restore Previous Brightness action.
+value and mode locally for the Restore Previous Brightness action and for
+recovering an unconfirmed preview. It also stores your chosen minimum brightness
+and brightness confirmation preference on the device.
